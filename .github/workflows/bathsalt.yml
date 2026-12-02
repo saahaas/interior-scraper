@@ -1,0 +1,96 @@
+name: Bath salt scraper (3 parallel, auto-resume)
+
+# Every 6 hours: 3 runners work in parallel for ~5.5 hrs, push progress to
+# the PRIVATE data repo, then one job merges everything into bathsalt_leads_FINAL.xlsx.
+
+on:
+  schedule:
+    - cron: "30 */6 * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: bathsalt-scraper
+  cancel-in-progress: false
+
+jobs:
+  scrape:
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Checkout private data repo
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ secrets.DATA_REPO }}
+          token: ${{ secrets.DATA_REPO_TOKEN }}
+          path: data
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install Playwright + Chromium
+        run: |
+          pip install playwright openpyxl
+          python -m playwright install --with-deps chromium
+
+      - name: Run scraper shard ${{ matrix.shard }}
+        working-directory: data
+        env:
+          HEADLESS: "1"
+          SHARD_TOTAL: "3"
+          SHARD_INDEX: ${{ matrix.shard }}
+          MAX_RUNTIME_MINUTES: "320"
+          CAPTCHA_COOLDOWN_MIN: "10"
+          USER_DATA_DIR: /tmp/chrome_profile
+        run: python ../bathsalt_scraper_server.py
+        continue-on-error: true
+
+      - name: Save progress
+        if: always()
+        working-directory: data
+        run: |
+          git config user.name "scraper-bot"
+          git config user.email "scraper-bot@users.noreply.github.com"
+          git add -A
+          git commit -m "Shard ${{ matrix.shard }} progress $(date -u +'%Y-%m-%d %H:%M')" || exit 0
+          for i in 1 2 3 4 5 6 7 8 9 10; do
+            git pull --rebase -X theirs && git push && exit 0
+            sleep $((RANDOM % 20 + 5))
+          done
+          exit 1
+
+  merge:
+    needs: scrape
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Checkout private data repo
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ secrets.DATA_REPO }}
+          token: ${{ secrets.DATA_REPO_TOKEN }}
+          path: data
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Build combined Excel
+        working-directory: data
+        run: |
+          pip install openpyxl
+          python ../merge_bathsalt.py
+          git config user.name "scraper-bot"
+          git config user.email "scraper-bot@users.noreply.github.com"
+          git add -A
+          git commit -m "Merged Excel $(date -u +'%Y-%m-%d %H:%M')" || exit 0
+          git pull --rebase -X theirs && git push
